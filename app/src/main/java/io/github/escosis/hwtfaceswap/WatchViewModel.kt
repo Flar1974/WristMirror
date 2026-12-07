@@ -349,7 +349,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
             restoreHuaweiId(address)
         }
         val faces = s.faces.map { f -> FaceItem(f.id, f.version, f.type ?: 0, f.expandType, s.names["${f.id}_${f.version}"],
-            FacePolicy.current(f), FacePolicy.eligible(f), FacePolicy.kind(f), activatable = FacePolicy.canActivate(f)) }
+            FacePolicy.current(f), FacePolicy.eligible(f), FacePolicy.kind(f), activatable = FacePolicy.canActivate(f), deletable = FacePolicy.canDelete(f)) }
         val queuedStart = startingOperation
         val replacement = replacementDialog(s)
         val deletion = deletionDialog(s)
@@ -372,7 +372,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
             deviceAddress = s.deviceAddress, serialNumber = s.serialNumber, firmware = s.firmware, deviceModel = s.deviceModel,
             batteryPercent = s.batteryPercent, freeMemoryBytes = s.freeMemoryBytes,
             width = s.width, height = s.height, capability = s.capability,
-            faces = faces, listReady = s.listReady, listRefreshing = s.listRefreshing,
+            faces = faces, listReady = s.listReady, listComplete = runtime.watchfaces.inventoryComplete(s.epoch), listRefreshing = s.listRefreshing,
             selectedId = null, operation = op, replacementDialog = replacement, deletionDialog = deletion, activationDialog = activation, needsPin = s.needsPin, pinMessage = s.pinMessage,
             rebindCount = s.rebind, quarantine = (s.failed && !s.ready) || runtime.watchfaces.reconnectRequired(s.epoch),
             statusMessage = when {
@@ -768,6 +768,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
     @Deprecated("Global face selection is disabled; use the row-scoped action overloads")
     override fun selectFace(id: String) {}
     private fun replacementError(code: String): String = when(code) {
+        "REPLACEMENT_BASELINE_VERSION_REQUIRED" -> "手表未提供原版本，暂不能替换。刷新后若读到实际版本，可再操作。"
         "FRESH_DEVICE_LIST_REQUIRED" -> "列表已过期或仍在查询，尚未发送替换指令。请刷新列表后重新选择 HWT。"
         "SELECTED_FACE_CHANGED", "SELECTED_ID_NOT_UNIQUE", "VERSION_CHANGED" -> "所选表盘或版本已变化，尚未发送替换指令。请刷新并重新选择。"
         "SELECTED_CONNECTION_CHANGED" -> "连接已变化，尚未发送替换指令。请在当前手表重新选择。"
@@ -842,7 +843,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
             ui.selectedDeviceAddress?.equals(target.address, true) == true && ui.connectionFormRevision == target.formRevision &&
             snapshot.operationRevision == target.operationRevision
     }
-    private fun captureRow(rendered: FaceItem, epoch: Long): RowTarget {
+    private fun captureRow(rendered: FaceItem, epoch: Long, activation: Boolean = false): RowTarget {
         val ui = mutable.value; val snapshot = runtime.snapshot()
         if(!UiPolicy.canOperateFaces(ui)) throw Core.Fault("FRESH_DEVICE_LIST_REQUIRED")
         if(snapshot.active || snapshot.connecting || snapshot.needsPin || snapshot.replacementDialog != null || snapshot.deletionDialog != null || snapshot.activationDialog != null) throw Core.Fault("WATCHFACE_OPERATION_BUSY")
@@ -852,16 +853,17 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
         val actual = snapshot.faces.filter { it.id == rendered.id }.singleOrNull() ?: throw Core.Fault("SELECTED_ID_NOT_UNIQUE")
         if(!matchesRow(rendered, actual)) throw Core.Fault("SELECTED_FACE_CHANGED")
         val target = RowTarget(rendered, actual, epoch, address, ui.connectionFormRevision, snapshot.operationRevision)
-        currentRow(target)
+        currentRow(target, activation = activation)
         return target
     }
     /** 每次使用都重验原行，不读 selectedId、不跟随新展开行、不把缺失 raw 字段修复为 0。 */
-    private fun currentRow(target: RowTarget, deletionFresh: Boolean = false): Pair<TlvView.Face, AppRuntime.Snapshot> {
+    private fun currentRow(target: RowTarget, deletionFresh: Boolean = false, activation: Boolean = false): Pair<TlvView.Face, AppRuntime.Snapshot> {
         val snapshot = runtime.snapshot()
         if(!rowContextIsCurrent(target, snapshot)) throw Core.Fault("SELECTED_CONNECTION_CHANGED")
         if(preparing || filePickToken != null || startingOperation != null || snapshot.needsPin) throw Core.Fault("WATCHFACE_OPERATION_BUSY")
         if(runtime.watchfaces.reconnectRequired(target.epoch)) throw Core.Fault("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT")
-        val fresh = if(deletionFresh) runtime.watchfaces.deletionListFresh(target.epoch) else runtime.watchfaces.replacementListFresh(target.epoch)
+        val fresh = if(activation) runtime.watchfaces.activationListFresh(target.epoch)
+            else if(deletionFresh) runtime.watchfaces.deletionListFresh(target.epoch) else runtime.watchfaces.replacementListFresh(target.epoch)
         if(!snapshot.listReady || !fresh) throw Core.Fault("FRESH_DEVICE_LIST_REQUIRED")
         val actual = snapshot.faces.filter { it.id == target.rendered.id }.singleOrNull() ?: throw Core.Fault("SELECTED_ID_NOT_UNIQUE")
         if(!matchesRow(target.rendered, actual)) throw Core.Fault("SELECTED_FACE_CHANGED")
@@ -869,11 +871,11 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
     }
     private fun currentDeletionFace(target: RowTarget): TlvView.Face {
         val actual = currentRow(target, deletionFresh = true).first
-        if(!FacePolicy.eligible(actual)) throw Core.Fault("SELECTED_FACE_CHANGED")
+        if(!FacePolicy.canDelete(actual)) throw Core.Fault("SELECTED_FACE_CHANGED")
         return actual
     }
     private fun currentActivationFace(target: RowTarget): TlvView.Face {
-        val actual = currentRow(target).first
+        val actual = currentRow(target, activation = true).first
         if(!FacePolicy.canActivate(actual)) throw Core.Fault("SELECT_EXISTING_ACTIVATABLE_FACE")
         return actual
     }
@@ -998,7 +1000,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
         val address = SavedWatchStore.canonicalAddress(snapshot.deviceAddress) ?: return
         val revision = snapshot.operationRevision
         val formRevision = ui.connectionFormRevision
-        fun validate() {
+        fun validate(): Set<String> {
             val now = runtime.snapshot(); val current = mutable.value
             if(closed || current.introductionPending || removalWorking() || removalBlocks(address) || preparing || filePickToken != null ||
                 startingOperation != null || deletionPreparation != null || runtime.watchfaces.busy() || now.active || now.needsPin ||
@@ -1007,20 +1009,21 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
                 current.selectedDeviceAddress?.equals(address, true) != true || current.connectionFormRevision != formRevision ||
                 now.operationRevision != revision) throw Core.Fault("SELECTED_CONNECTION_CHANGED")
             if(runtime.watchfaces.reconnectRequired(epoch)) throw Core.Fault("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT")
-            if(!now.listReady || !runtime.watchfaces.replacementListFresh(epoch)) throw Core.Fault("FRESH_DEVICE_LIST_REQUIRED")
+            val occupied = runtime.watchfaces.occupiedFaceIds(epoch)
+            if(!now.listReady || occupied == null) throw Core.Fault("FRESH_DEVICE_LIST_REQUIRED")
             if(source !== imported || chosenPayloadKind != payloadKind || current.source?.payloadKind != payloadKind ||
                 selectedPayload() !== payload || !imported.matchesPayload(payload) ||
                 !payload.file.isFile || payload.file.length() != payload.size.toLong()) throw Core.Fault("SOURCE_SELECTION_CHANGED")
+            return occupied
         }
         try {
-            validate()
+            val occupied = validate()
             val random = java.security.SecureRandom()
-            val id = DirectInstallTargetPolicy.allocate(snapshot.faces.map { it.id }) { random.nextInt(DirectInstallTargetPolicy.MAX_SAFE_ID) + 1 }
+            val id = DirectInstallTargetPolicy.allocate(occupied) { random.nextInt(DirectInstallTargetPolicy.MAX_SAFE_ID) + 1 }
                 ?: throw Core.Fault("DIRECT_INSTALL_ID_UNAVAILABLE")
             val filename = ui.source?.fileName ?: imported.title
             prompt("direct_install", "直接安装表盘？", "$filename\n格式：${PayloadKinds.displayFormat(ui.source?.detectedPayloadKinds ?: listOf(payloadKind))}\n将传输：${PayloadKinds.detail(payloadKind)}\n传输大小：${payload.size} B\n\n请先确认目标手表是 WATCH 系列全能模式，或其他系列/模式且固件版本在 6.0.0.32 之前。", false, "安装", {
-                validate()
-                if(runtime.snapshot().faces.any { DirectInstallTargetPolicy.sameNumericId(it.id, id) }) throw Core.Fault("DIRECT_INSTALL_ID_CONFLICT")
+                if(validate().any { DirectInstallTargetPolicy.sameNumericId(it, id) }) throw Core.Fault("DIRECT_INSTALL_ID_CONFLICT")
                 val request = runtime.watchfaces.newDirectInstallRequest(id, DirectInstallTargetPolicy.VERSION, epoch)
                 if(!runtime.openReplacementDialog(request, imported.title, filename)) throw Core.Fault("WATCHFACE_OPERATION_BUSY")
                 fileOnlyPreview = true
@@ -1042,6 +1045,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
         try {
             val row = captureRow(face, epoch)
             val (observed, snapshot) = currentRow(row)
+            if(observed.emptyVersionObserved) throw Core.Fault("REPLACEMENT_BASELINE_VERSION_REQUIRED")
             if(!FacePolicy.eligible(observed)) throw Core.Fault("SELECT_EXISTING_ORDINARY_FACE")
             val target = Pick(row, VersionPolicy.next(observed.id, observed.version, snapshot.faces))
             val current = currentPickFace(target)
@@ -1154,7 +1158,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
             runtime.watchfaces.busy() || pending != null || mutable.value.prompt != null || mutable.value.needsPin) return
         var identity: WatchfaceManager.ActivationIdentity? = null
         try {
-            val row = captureRow(face, epoch)
+            val row = captureRow(face, epoch, activation = true)
             val actual = currentActivationFace(row)
             if(FacePolicy.current(actual)) { message("该表盘正在使用"); return }
             val request = runtime.watchfaces.newActivationRequest(actual, epoch)
@@ -1193,7 +1197,7 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
         var preparation: DeletionPreparation? = null
         try {
             val row = captureRow(face, epoch)
-            if(!FacePolicy.eligible(row.face)) throw Core.Fault("SELECT_EXISTING_ORDINARY_FACE")
+            if(!FacePolicy.canDelete(row.face)) throw Core.Fault("SELECT_EXISTING_DELETABLE_FACE")
             val captured = DeletionPreparation(tokens.incrementAndGet(), row)
             preparation = captured; deletionPreparation = captured
             runtime.logs.record("删除准备", "token=${captured.token} id=${row.face.id} version=${row.face.version} captured_epoch=$epoch new_list_required=true")
@@ -1230,7 +1234,8 @@ class WatchViewModel(application: Application) : AndroidViewModel(application), 
             val actual = currentDeletionFace(row)
             val title = row.rendered.title
             val currentWarning = if(FacePolicy.current(actual)) "\n该表盘正在使用，删除后手表可能切换到其他表盘。" else ""
-            prompt("deletion", "删除该表盘？", "$title\nID：${actual.id}\n原版本：${actual.version}$currentWarning\n\n将从手表移除该表盘，删除后无法直接恢复。", true, "删除", { startDeletion(row, title) }, ownedToken = preparation.token)
+            val version = actual.version.ifEmpty { "手表回报为空" }
+            prompt("deletion", "删除该表盘？", "$title\nID：${actual.id}\n原版本：$version$currentWarning\n\n将从手表移除该表盘，删除后无法直接恢复。", true, "删除", { startDeletion(row, title) }, ownedToken = preparation.token)
         } catch(e: Exception) { message(deletionError(Core.code(e))) }
     }
     private fun startDeletion(row: RowTarget, title: String) {

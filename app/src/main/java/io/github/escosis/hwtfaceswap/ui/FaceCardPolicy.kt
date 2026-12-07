@@ -32,6 +32,7 @@ internal data class FaceCardGuardFrame(
     val connected: Boolean,
     val connecting: Boolean,
     val listReady: Boolean,
+    val listComplete: Boolean,
     val listRefreshing: Boolean,
     val quarantine: Boolean,
     val pickingHwt: Boolean,
@@ -49,7 +50,7 @@ internal data class FaceCardGuardFrame(
     companion object {
         fun capture(state: AppUiState) = FaceCardGuardFrame(
             state.connectionEpoch, state.deviceAddress, state.introductionPending,
-            state.connected, state.connecting, state.listReady, state.listRefreshing,
+            state.connected, state.connecting, state.listReady, state.listComplete, state.listRefreshing,
             state.quarantine, state.pickingHwt, state.operation.active,
             state.replacementDialog, state.activationDialog, state.deletionDialog,
             state.prompt, state.needsPin, state.unpairWorking, state.unpairing,
@@ -110,7 +111,7 @@ internal object FaceCardPolicy {
     private val sourceRequired = FaceCardDisabledReason("source", "请先选择 HWT 文件")
     private val alreadyCurrent = FaceCardDisabledReason("current", "该表盘正在使用，无需重复启用")
 
-    /** 覆盖/删除沿用 selectable，启用只看独立的 activatable；不放宽特殊表盘覆盖门槛。 */
+    /** 启用、删除和替换分别核对资格；显式空版本不是可用于替换的版本基线。 */
     fun reason(state: AppUiState, face: FaceItem, action: FaceCardAction): FaceCardDisabledReason? {
         commonReason(state)?.let { return it }
         if (!rowCurrent(face, state.connectionEpoch, state)) return expired
@@ -120,7 +121,10 @@ internal object FaceCardPolicy {
                 if (face.current) return alreadyCurrent
             }
             FaceCardAction.REPLACE, FaceCardAction.DELETE -> {
-                if (!face.selectable) return overwriteReason(face, action)
+                if (action == FaceCardAction.REPLACE && face.version.isEmpty()) {
+                    return FaceCardDisabledReason("version_missing", "手表未提供原版本，暂不能替换。刷新后若读到实际版本，可再操作。")
+                }
+                if (!(if (action == FaceCardAction.DELETE) face.deletable else face.selectable)) return overwriteReason(face, action)
                 if (action == FaceCardAction.REPLACE && state.source == null) return sourceRequired
                 if (action == FaceCardAction.REPLACE && state.source?.replacementAvailable == false)
                     return FaceCardDisabledReason(
@@ -154,7 +158,7 @@ internal object FaceCardPolicy {
         rendered.id == actual.id && rendered.version == actual.version &&
             rendered.rawType == actual.rawType && rendered.expandType == actual.expandType &&
             rendered.current == actual.current && rendered.selectable == actual.selectable &&
-            rendered.activatable == actual.activatable && rendered.kind == actual.kind
+            rendered.activatable == actual.activatable && rendered.deletable == actual.deletable && rendered.kind == actual.kind
 
     fun current(frame: FaceCardActionFrame, latest: AppUiState): Boolean =
         frame.renderedRowWasUnique && frame.guard == FaceCardGuardFrame.capture(latest) &&

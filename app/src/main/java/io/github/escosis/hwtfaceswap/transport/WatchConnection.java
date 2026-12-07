@@ -36,7 +36,8 @@ public final class WatchConnection implements LinkChannel.Listener {
     private LegacyBrHandshake legacyBr;
     private volatile WatchfaceSession watchfaceSession;
     // Local ingress fence only: a response buffered before its request cannot own the new phase.
-    private volatile long classicSendRevision;
+    private volatile long watchfaceSendRevision;
+    private long modernListSent;
     private final long[] classicControlSent = new long[7];
     private long classicFileInfoSent,classicFirstChunkSent;
     private volatile long epoch;private volatile boolean ready;private volatile String phase="IDLE";private volatile String address="";private String huaweiId="";private boolean ble,usedSavedKey;private byte[] selfId,pin,stored;private int rebindCount;private long deadline;private BroadcastReceiver bondReceiver;private long legacyCounter;
@@ -105,13 +106,16 @@ public final class WatchConnection implements LinkChannel.Listener {
     private void disconnectActor(){userStopped=true;autoRetry=0;long closingEpoch=epoch;closeLocal();epoch++;stage("IDLE","连接已断开",0);if(listener!=null){listener.onPin(false,"");listener.onClosed(closingEpoch,"USER_DISCONNECTED");}}
     public void onOpen(long own,String name){actor.post(()->{if(own!=epoch||store.removals().blocked(address))return;try{try{deviceName=WristInitialization.boundedDeviceName(name);}catch(IOException ignored){deviceName="HUAWEI Watch";}log.deviceContext(deviceName,null);stage("LINK_PARAMS","读取链路参数",15000);sendPlain(1,1,LinkCapabilities.linkRequest());}catch(IOException e){fail(Core.code(e));}});}
     public void onFailure(long own,String error){actor.post(()->{if(own==epoch&&!store.removals().blocked(address))fail(error);});}
-    public void onBytes(long own,byte[] bytes){final long ingress=classicSendRevision;final byte[] data=bytes.clone();actor.post(()->{if(own!=epoch||store.removals().blocked(address))return;try{int before=decoder.errors();List<FrameCodec.Packet> packets=decoder.receive(data,SystemClock.elapsedRealtime(),ingress);if(decoder.errors()!=before)log.record("FRAME_INVALID","reason="+decoder.lastError()+" count="+decoder.errors());if(decoder.errors()>16)throw new Core.Fault("TOO_MANY_INVALID_FRAMES");for(FrameCodec.Packet p:packets){if(own!=epoch)return;byte[] body=p.body();
+    public void onBytes(long own,byte[] bytes){final long ingress=watchfaceSendRevision;final byte[] data=bytes.clone();actor.post(()->{if(own!=epoch||store.removals().blocked(address))return;try{int before=decoder.errors();List<FrameCodec.Packet> packets=decoder.receive(data,SystemClock.elapsedRealtime(),ingress);if(decoder.errors()!=before)log.record("FRAME_INVALID","reason="+decoder.lastError()+" count="+decoder.errors());if(decoder.errors()>16)throw new Core.Fault("TOO_MANY_INVALID_FRAMES");for(FrameCodec.Packet p:packets){if(own!=epoch)return;byte[] body=p.body();
                  if(legacyBr!=null){
                      if(legacyBr.ready(own))handleClassicWatchface(own,p.ingressStamp,p.service,p.command,body);
                      else handleLegacyBr(own,p.service,p.command,body);
                      continue;
                  }
                  boolean expected=expectedAuthPacket(p.service,p.command),business=watchfacesReady()&&knownBusinessPacket(p.service,p.command);
+                 if(business&&p.service==0x27&&p.command==2&&p.ingressStamp<modernListSent){
+                     log.record("MODERN_LIST_BEFORE_REQUEST_IGNORED","coalesced_or_fragmented=true no_wire_nonce=true");continue;
+                 }
                 if(!expected&&!business){logUnhandled(p.service,p.command,body);if(ready&&listener!=null)listener.onPacket(own,p.service,p.command,body,false);continue;}
                 boolean encrypted;try{encrypted=CryptoSession.wrapped(body);}catch(IOException e){
                     if(expected){
@@ -294,12 +298,12 @@ public final class WatchConnection implements LinkChannel.Listener {
         return required>0&&ingress>=required;
     }
     private void markClassicRequest(int service,int command){
-        long revision=classicSendRevision+1;
+        long revision=watchfaceSendRevision+1;
         if(service==0x27&&command!=5)classicControlSent[command]=revision;
         else if(service==FileTransfer.SERVICE&&command==2){classicFileInfoSent=revision;classicFirstChunkSent=0;}
         else if(service==FileTransfer.SERVICE&&command==6&&classicFirstChunkSent==0)classicFirstChunkSent=revision;
         else return;
-        classicSendRevision=revision;
+        watchfaceSendRevision=revision;
     }
     /** 名称、固件、序列号、型号独立校验；只在同一已验证连接完成初始化后公开。 */
     private void observeProductInfo(long own,List<TlvView.Part> fields){
@@ -472,6 +476,9 @@ public final class WatchConnection implements LinkChannel.Listener {
             catch(SecurityException e){throw new Core.Fault("BLUETOOTH_PERMISSION_REQUIRED");}
         }else{
             log.packet(false,service,command,body.length,fields,encrypt);
+            if(encrypt&&service==0x27&&command==2){
+                modernListSent=watchfaceSendRevision+1;watchfaceSendRevision=modernListSent;
+            }
             channel.send(frames,caps.mtu,caps.intervalMs);
         }
     }
@@ -527,5 +534,5 @@ public final class WatchConnection implements LinkChannel.Listener {
             try{open(false);}catch(SecurityException e){fail("BLUETOOTH_PERMISSION_REQUIRED");}catch(IOException e){fail(Core.code(e));}
         },delay);
     }
-    private void closeLocal(){unregisterBond();ready=false;watchfaceSession=null;Arrays.fill(classicControlSent,0);classicFileInfoSent=classicFirstChunkSent=0;sessionVerified=false;initService=initCommand=nextInit=-1;auxiliaryPending.clear();telemetry=null;observedFirmware=publishedFirmware=observedModel=publishedModel=null;stageSerial++;if(channel!=null)channel.close();channel=null;if(cipher!=null)cipher.close();cipher=null;if(iso!=null)iso.close();iso=null;if(lite!=null)lite.close();lite=null;if(legacyBr!=null)legacyBr.close();legacyBr=null;for(byte[] b:new byte[][]{stored,selfId,pin,caps.serverNonce})if(b!=null)Arrays.fill(b,(byte)0);stored=null;selfId=null;pin=null;caps.serverNonce=null;decoder.clear();}
+    private void closeLocal(){unregisterBond();ready=false;watchfaceSession=null;Arrays.fill(classicControlSent,0);classicFileInfoSent=classicFirstChunkSent=modernListSent=0;sessionVerified=false;initService=initCommand=nextInit=-1;auxiliaryPending.clear();telemetry=null;observedFirmware=publishedFirmware=observedModel=publishedModel=null;stageSerial++;if(channel!=null)channel.close();channel=null;if(cipher!=null)cipher.close();cipher=null;if(iso!=null)iso.close();iso=null;if(lite!=null)lite.close();lite=null;if(legacyBr!=null)legacyBr.close();legacyBr=null;for(byte[] b:new byte[][]{stored,selfId,pin,caps.serverNonce})if(b!=null)Arrays.fill(b,(byte)0);stored=null;selfId=null;pin=null;caps.serverNonce=null;decoder.clear();}
 }

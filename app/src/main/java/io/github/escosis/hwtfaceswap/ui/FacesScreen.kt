@@ -220,7 +220,7 @@ internal fun FacesScreen(
         }
         item(key = "list_heading") {
             SectionHeading(when {
-                state.listReady -> "全部表盘（${state.faces.size}）"
+                state.listReady && state.listComplete -> "全部表盘（${state.faces.size}）"
                 state.faces.isNotEmpty() -> "已读取的表盘（${state.faces.size}）"
                 else -> "表盘列表"
             })
@@ -230,7 +230,8 @@ internal fun FacesScreen(
                 EmptyCard(
                     title = when {
                         state.listRefreshing -> "正在读取表盘"
-                        state.listReady -> "手表返回了空列表"
+                        state.listReady && state.listComplete -> "手表返回了空列表"
+                        state.listReady -> "没有读到信息完整的表盘"
                         else -> "尚未读取到表盘"
                     },
                     message = when {

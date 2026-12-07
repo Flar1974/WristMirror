@@ -20,9 +20,42 @@ public final class WatchScanner {
     public boolean hasPermissions(){for(String p:permissions())if(context.checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
     public BluetoothAdapter adapter(){return adapter;}
     @SuppressLint("MissingPermission") public void start(Listener callback){stop();listener=callback;if(!hasPermissions()){callback.onStopped("BLUETOOTH_PERMISSION_REQUIRED");return;}if(adapter==null||!adapter.isEnabled()){callback.onStopped("BLUETOOTH_DISABLED");return;}active=true;long token=++serial;items.clear();
-        try{for(BluetoothDevice d:adapter.getBondedDevices())add(d,null);IntentFilter f=new IntentFilter();f.addAction(BluetoothDevice.ACTION_FOUND);f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);if(Build.VERSION.SDK_INT>=33)context.registerReceiver(receiver,f,Context.RECEIVER_EXPORTED);else context.registerReceiver(receiver,f);registered=true;adapter.startDiscovery();BluetoothLeScanner le=adapter.getBluetoothLeScanner();if(le!=null)le.startScan(Collections.emptyList(),new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),scan);main.postDelayed(()->{if(active&&serial==token){stop();callback.onStopped("扫描完成");}},12000L);}catch(SecurityException e){stop();callback.onStopped("BLUETOOTH_PERMISSION_REQUIRED");}catch(RuntimeException e){stop();callback.onStopped("SCAN_FAILED");}}
-    @SuppressLint("MissingPermission") private void add(BluetoothDevice d,Integer rssi){if(!active||d==null)return;try{String n=d.getName();if(n==null)n="未命名设备";String low=n.toLowerCase(Locale.ROOT);if(!low.contains("huawei")&&!low.contains("honor")&&!low.contains("watch")&&!low.contains("华为")&&!low.contains("荣耀"))return;String a=d.getAddress();items.put(a,new Item(a,n.length()>80?n.substring(0,80):n,d.getBondState()==BluetoothDevice.BOND_BONDED,d.getType()==BluetoothDevice.DEVICE_TYPE_LE,rssi));if(listener!=null)listener.onItems(Collections.unmodifiableList(new ArrayList<>(items.values())));}catch(SecurityException ignored){}}
-    private final BroadcastReceiver receiver=new BroadcastReceiver(){public void onReceive(Context c,Intent i){if(!active)return;if(BluetoothDevice.ACTION_FOUND.equals(i.getAction())){BluetoothDevice d=Build.VERSION.SDK_INT>=33?i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice.class):i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);short r=i.getShortExtra(BluetoothDevice.EXTRA_RSSI,Short.MIN_VALUE);add(d,r==Short.MIN_VALUE?null:(int)r);}}};
-    private final ScanCallback scan=new ScanCallback(){public void onScanResult(int type,ScanResult result){main.post(()->add(result.getDevice(),result.getRssi()));}public void onScanFailed(int error){if(listener!=null)main.post(()->listener.onStopped("BLE_SCAN_ERROR_"+error));}};
+        try{for(BluetoothDevice d:adapter.getBondedDevices())add(d,null,null);IntentFilter f=new IntentFilter();f.addAction(BluetoothDevice.ACTION_FOUND);f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);if(Build.VERSION.SDK_INT>=33)context.registerReceiver(receiver,f,Context.RECEIVER_EXPORTED);else context.registerReceiver(receiver,f);registered=true;adapter.startDiscovery();BluetoothLeScanner le=adapter.getBluetoothLeScanner();if(le!=null)le.startScan(Collections.emptyList(),new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),scan);main.postDelayed(()->{if(active&&serial==token){stop();callback.onStopped("扫描完成");}},12000L);}catch(SecurityException e){stop();callback.onStopped("BLUETOOTH_PERMISSION_REQUIRED");}catch(RuntimeException e){stop();callback.onStopped("SCAN_FAILED");}}
+
+    /** 只决定是否在扫描列表中显示：覆盖腕连 3.5 的名称关键词，保留原有中文匹配。 */
+    static String candidateName(String cachedName,String discoveredName){
+        String name=cachedName==null||cachedName.trim().isEmpty()?discoveredName:cachedName;
+        if(name==null)return null;
+        String low=name.toLowerCase(Locale.ROOT);
+        boolean matches=low.contains("huawei")||low.contains("honor")||low.contains("watch")||
+                low.contains("band")||low.contains("gt")||low.contains("fit")||low.contains("movement")||
+                low.contains("ultimate")||low.contains("华为")||low.contains("荣耀");
+        return matches?name:null;
+    }
+    @SuppressLint("MissingPermission") private void add(BluetoothDevice d,String discoveredName,Integer rssi){
+        if(!active||d==null)return;
+        try{
+            String name=candidateName(d.getName(),discoveredName);
+            if(name==null)return;
+            String address=d.getAddress();
+            items.put(address,new Item(address,name.length()>80?name.substring(0,80):name,d.getBondState()==BluetoothDevice.BOND_BONDED,d.getType()==BluetoothDevice.DEVICE_TYPE_LE,rssi));
+            if(listener!=null)listener.onItems(Collections.unmodifiableList(new ArrayList<>(items.values())));
+        }catch(SecurityException ignored){}
+    }
+    private final BroadcastReceiver receiver=new BroadcastReceiver(){
+        public void onReceive(Context c,Intent i){
+            if(!active||!BluetoothDevice.ACTION_FOUND.equals(i.getAction()))return;
+            BluetoothDevice d=Build.VERSION.SDK_INT>=33?i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice.class):i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            short r=i.getShortExtra(BluetoothDevice.EXTRA_RSSI,Short.MIN_VALUE);
+            add(d,i.getStringExtra(BluetoothDevice.EXTRA_NAME),r==Short.MIN_VALUE?null:(int)r);
+        }
+    };
+    private final ScanCallback scan=new ScanCallback(){
+        public void onScanResult(int type,ScanResult result){main.post(()->{
+            ScanRecord record=result.getScanRecord();
+            add(result.getDevice(),record==null?null:record.getDeviceName(),result.getRssi());
+        });}
+        public void onScanFailed(int error){if(listener!=null)main.post(()->listener.onStopped("BLE_SCAN_ERROR_"+error));}
+    };
     @SuppressLint("MissingPermission") public void stop(){active=false;serial++;if(registered){try{context.unregisterReceiver(receiver);}catch(IllegalArgumentException ignored){}registered=false;}if(adapter!=null)try{adapter.cancelDiscovery();BluetoothLeScanner le=adapter.getBluetoothLeScanner();if(le!=null)le.stopScan(scan);}catch(SecurityException ignored){}catch(RuntimeException ignored){}}
 }

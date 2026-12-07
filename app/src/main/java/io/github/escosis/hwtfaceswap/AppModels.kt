@@ -36,6 +36,7 @@ data class FaceItem(
     val selectable: Boolean = false,
     val kind: String = "类型未确认",
     val activatable: Boolean = false,
+    val deletable: Boolean = selectable,
 ) {
     val title: String get() = when (kind) {
         "趣味贴纸", "相册表盘", "视频表盘" -> kind
@@ -136,6 +137,7 @@ data class AppUiState(
     val capability: Long? = null,
     val faces: List<FaceItem> = emptyList(),
     val listReady: Boolean = false,
+    val listComplete: Boolean = false,
     val listRefreshing: Boolean = false,
     val selectedId: String? = null,
     val source: SourceInfo? = null,
